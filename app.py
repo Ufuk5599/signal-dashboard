@@ -26,6 +26,21 @@ def load(symbol, label):
     return df, closed
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def eur_rate():
+    """Wie viele Dollar ein Euro kostet."""
+    return float(yf.Ticker("EURUSD=X").history(period="5d")["Close"].dropna().iloc[-1])
+
+
+def unit():
+    # \$ verhindert, dass Streamlit Text als Formel darstellt.
+    return "€" if st.session_state.get("waehrung") == "Euro" else "\\$"
+
+
+def divisor():
+    return eur_rate() if st.session_state.get("waehrung") == "Euro" else 1.0
+
+
 def indicators(df, volume_filter=False):
     d = df.copy()
     close = d["Close"]
@@ -123,7 +138,7 @@ def buy_levels(symbol, d, closed):
     for kind, price in (("Ausbruch: kaufen über", window["High"].max()),
                         ("Boden: kaufen nahe", window["Low"].min())):
         t = targets(d, closed - 1, price)
-        rows.append({"Wert": symbol, "Art": kind, "Kaufpreis $": round(price, 2),
+        rows.append({"Wert": symbol, "Art": kind, "Kaufpreis": round(price, 2),
                      "Verkauf 1": round(t[0], 2), "Verkauf 2": round(t[1], 2),
                      "Verkauf 3": round(t[2], 2)})
     return rows
@@ -144,8 +159,8 @@ def extra_sources(symbol, price):
         try:
             other = float(pd.read_json(StringIO(get(
                 f"https://api.exchange.coinbase.com/products/{symbol}/ticker")),
-                typ="series")["price"])
-            st.write(f"Coinbase: {other:.2f} $ (Abweichung zu Yahoo "
+                typ="series")["price"]) / divisor()
+            st.write(f"Coinbase: {other:.2f} {unit()} (Abweichung zu Yahoo "
                      f"{(price / other - 1) * 100:+.2f} %)")
         except Exception:
             st.write("Coinbase: gerade nicht abrufbar.")
@@ -187,17 +202,17 @@ def plan(symbol, d, closed, position, use_stop, factor):
     if position:
         offen = [t for t in position["ziele"][position["erreicht"]:]]
         st.write("Die App führt eine offene Position seit "
-                 f"{position['einstieg']:.2f} $.")
+                 f"{position['einstieg']:.2f} {unit()}.")
         for t in offen:
-            st.write(f"- Steigt der Kurs auf **{t:.2f} $**: verkaufen (Kursziel).")
+            st.write(f"- Steigt der Kurs auf **{t:.2f} {unit()}**: verkaufen (Kursziel).")
         st.write("- Melden 3 von 4 Bausteinen fallende Kurse: verkaufen.")
         if use_stop:
-            st.write(f"- Stop-Loss-Marke: {position['einstieg'] - factor * position['atr']:.2f} $")
+            st.write(f"- Stop-Loss-Marke: {position['einstieg'] - factor * position['atr']:.2f} {unit()}")
     else:
         high, low = buy_levels(symbol, d, closed)
-        st.write(f"- Steigt der Kurs über **{high['Kaufpreis $']:.2f} $**: Ausbruch, "
+        st.write(f"- Steigt der Kurs über **{high['Kaufpreis']:.2f} {unit()}**: Ausbruch, "
                  "Kauf prüfen und auf das Signal \u201eKaufen\u201c achten.")
-        st.write(f"- Fällt der Kurs nahe **{low['Kaufpreis $']:.2f} $**: möglicher "
+        st.write(f"- Fällt der Kurs nahe **{low['Kaufpreis']:.2f} {unit()}**: möglicher "
                  "Boden, erst abwarten, ob er hält.")
         st.write("- Dazwischen: abwarten.")
         st.dataframe(pd.DataFrame([high, low]).drop(columns="Wert"), hide_index=True)
@@ -208,8 +223,9 @@ def analysts(symbol):
         return
     try:
         a = yf.Ticker(symbol).analyst_price_targets
-        st.write(f"**Analysten-Kursziele (Yahoo):** tief {a['low']:.2f} $, "
-                 f"Mittel {a['mean']:.2f} $, hoch {a['high']:.2f} $. "
+        a = {k: a[k] / divisor() for k in ("low", "mean", "high")}
+        st.write(f"**Analysten-Kursziele (Yahoo):** tief {a['low']:.2f} {unit()}, "
+                 f"Mittel {a['mean']:.2f} {unit()}, hoch {a['high']:.2f} {unit()}. "
                  "Das sind Schätzungen, meist für etwa 12 Monate.")
     except Exception:
         st.write("Analysten-Kursziele: nicht verfügbar.")
@@ -244,6 +260,14 @@ def heatmap(symbols):
 def main():
     st.set_page_config(page_title="Signal-Dashboard", layout="wide")
     st.title("Signal-Dashboard")
+    st.radio("Währung", ["Dollar", "Euro"], horizontal=True, key="waehrung")
+    try:
+        rate = divisor()
+    except Exception:
+        st.error("Wechselkurs nicht abrufbar. Bitte auf Dollar umschalten.")
+        return
+    if rate != 1:
+        st.caption(f"Alle Preise zum aktuellen Kurs umgerechnet: 1 € = {rate:.4f} US-Dollar.")
     with st.sidebar:
         text = st.text_area("Werte (mit Komma trennen)", ", ".join(NAMES))
         label = st.selectbox("Zeitrahmen", list(FRAMES), index=2)
@@ -262,6 +286,9 @@ def main():
             if closed < 60:
                 st.warning(f"{symbol}: keine ausreichenden Daten.")
                 continue
+            df = df.copy()
+            df[["Open", "High", "Low", "Close"]] = df.reindex(
+                columns=["Open", "High", "Low", "Close"]) / rate
             d = indicators(df, volume_filter)
             results[symbol] = (d, closed) + replay(d, closed)
         except Exception as error:
@@ -281,7 +308,7 @@ def main():
         price = d["Close"].iloc[-1]
         box = (st.success if action == "Kaufen"
                else st.error if action.startswith("Verkaufen") else st.info)
-        box(f"**{NAMES.get(chosen, chosen)}: {action}** (letzter Kurs {price:.2f} $)")
+        box(f"**{NAMES.get(chosen, chosen)}: {action}** (letzter Kurs {price:.2f} {unit()})")
         plan(chosen, d, closed, position, use_stop, factor)
         analysts(chosen)
         st.line_chart(d[["Close", "Schnitt 20", "Schnitt 50"]].tail(200))
@@ -293,7 +320,7 @@ def main():
 
         st.subheader("Alle auf einen Blick")
         st.dataframe(pd.DataFrame(
-            [{"Wert": NAMES.get(s, s), "Stand": status(*r), "Kurs $": round(r[0]["Close"].iloc[-1], 2)}
+            [{"Wert": NAMES.get(s, s), "Stand": status(*r), "Kurs": round(r[0]["Close"].iloc[-1], 2)}
              for s, r in results.items()]), hide_index=True)
     st.caption("Testversion ohne Backtest. Keine Vorhersage und keine "
                "Anlageempfehlung. Daten eventuell verzögert.")
