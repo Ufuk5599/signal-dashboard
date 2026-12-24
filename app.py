@@ -329,6 +329,42 @@ def heatmap(symbols):
                    "Tageswerte nach UTC.")
 
 
+@st.fragment(run_every="5min")
+def alerts(symbols, label, volume_filter):
+    """Prüft alle drei Strategien und meldet neue Signale als Pop-up."""
+    found = []
+    for symbol in symbols:
+        try:
+            df, closed = load(symbol, label)
+            if closed < 60:
+                continue
+            base = indicators(df, volume_filter)
+            for strategy in STRATEGIES:
+                d = apply_strategy(base.copy(), strategy)
+                action = status(d, closed, *replay(d, closed))
+                if action.startswith(("Kaufen", "Verkaufen")):
+                    key = f"{symbol}|{strategy}|{label}|{action}|{d.index[closed - 1]}"
+                    found.append((key, f"**{NAMES.get(symbol, symbol)}**: {action} ({strategy})"))
+        except Exception:
+            continue  # Die Warnung erscheint schon weiter unten.
+
+    seen = st.session_state.setdefault("gemeldet", set())
+    new = [(key, text) for key, text in found if key not in seen]
+    if new:
+        st.toast("  \n".join(text for _, text in new),
+                 icon="\U0001F514", duration="infinite")
+        seen.update(key for key, _ in new)
+
+    st.subheader("Neue Signale (alle Strategien)")
+    if found:
+        for _, text in found:
+            st.markdown(f"- {text}")
+    else:
+        st.write("Gerade kein Kauf- oder Verkaufssignal.")
+    st.caption(f"Zuletzt geprüft: {pd.Timestamp.now(tz='Europe/Berlin'):%H:%M} Uhr. "
+               "Die Prüfung läuft alle 5 Minuten, solange das Dashboard offen ist.")
+
+
 def main():
     st.set_page_config(page_title="Signal-Dashboard", layout="wide")
     st.title("Signal-Dashboard")
@@ -352,6 +388,7 @@ def main():
             load.clear()
 
     symbols = [s.strip().upper() for s in text.split(",") if s.strip()]
+    alerts(symbols, label, volume_filter)
     results = {}
     for symbol in symbols:
         try:
