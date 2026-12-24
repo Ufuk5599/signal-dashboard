@@ -75,6 +75,61 @@ def indicators(df, volume_filter=False):
     return d
 
 
+STRATEGIES = {"Trend": "3 von 4 Bausteinen (wie bisher).",
+              "Boden": "RSI war niedrig, Kurs war nahe am Tief und erholt sich erstmals.",
+              "Fibonacci / Elliott": "Vereinfacht: nach Welle 1 (Anstieg) fällt Welle 2 "
+                                     "um 38,2 bis 61,8 % zurück, Kauf bei Erholung für Welle 3."}
+
+
+def swings(d, k=3):
+    """Zickzack nur mit Vergangenheit: Start und Ende von Welle 1, Tief von Welle 2."""
+    nan = float("nan")
+    up, extreme, last_low, w0, w1, rows = True, d["High"].iloc[0], None, nan, nan, []
+    for high, low, atr in zip(d["High"], d["Low"], d["ATR"]):
+        if atr == atr:
+            if up:
+                if high > extreme:
+                    extreme = high
+                elif extreme - low >= k * atr:
+                    if last_low is not None:
+                        w0, w1 = last_low, extreme
+                    up, extreme = False, low
+            elif low < extreme:
+                extreme = low
+            elif high - extreme >= k * atr:
+                last_low, up, extreme, w0, w1 = extreme, True, high, nan, nan
+        rows.append((w0, w1, nan if up else extreme))
+    return pd.DataFrame(rows, columns=["W0", "W1", "W2"], index=d.index)
+
+
+def apply_strategy(d, strategy):
+    """Setzt Kaufsignal und die Marke, unter der die Idee ungültig ist."""
+    d["Aus"] = float("nan")
+    if strategy == "Trend":
+        return d
+    recovery = (d["Close"] > d["High"].shift(1)) & (d["Close"] > d["Open"])
+    if strategy == "Boden":
+        change = d["Close"].diff()
+        up = change.clip(lower=0).ewm(alpha=1 / 14, min_periods=14).mean()
+        down = (-change.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14).mean()
+        oversold = (100 * up / (up + down)).rolling(5).min() < 35
+        floor = d["Low"].rolling(20).min()
+        near = (d["Low"] - floor).rolling(5).min() <= 0.5 * d["ATR"]
+        buy, d["Aus"] = oversold & near & recovery, floor
+    else:
+        d = d.join(swings(d))
+        size = d["W1"] - d["W0"]
+        back = (d["W1"] - d["W2"]) / size
+        buy = back.between(0.382, 0.618) & recovery
+        d["Aus"] = d["W0"]
+        for n, factor in enumerate((1.0, 1.618, 2.618), 1):
+            d[f"Z{n}"] = d["W2"] + factor * size
+        buy &= d["Close"] < d["Z1"]
+    d["Kauf"] = buy
+    d["Verkauf"] = False
+    return d
+
+
 def targets(d, i, entry=None):
     """Drei Ziele über dem Einstieg: frühere Hochpunkte, sonst Schwankung."""
     atr = d["ATR"].iloc[i]
@@ -106,6 +161,8 @@ def replay(d, closed):
                 event = f"Verkaufen: Ziel {reached} erreicht"
             if done and candle["Verkauf"]:
                 event = "Verkaufen: Signal dreht"
+            elif done and candle["Close"] < position["aus"]:
+                event = "Verkaufen: Signal ungültig"
             if event:
                 price = (candle["Close"] if "Signal" in event
                          else position["ziele"][reached - 1])
@@ -115,7 +172,9 @@ def replay(d, closed):
         # Neuer Kauf nur bei neu auftretendem Signal und ohne offene Position.
         elif done and candle["Kauf"] and not d["Kauf"].iloc[i - 1]:
             position = {"einstieg": candle["Close"], "atr": candle["ATR"],
-                        "ziele": targets(d, i), "erreicht": 0, "seit": i}
+                        "aus": candle["Aus"],
+                        "ziele": ([candle["Z1"], candle["Z2"], candle["Z3"]]
+                                  if "Z1" in d else targets(d, i)), "erreicht": 0, "seit": i}
             event = "Kaufen"
             history.append((d.index[i], event, round(float(candle["Close"]), 2)))
     return position, history
@@ -131,17 +190,30 @@ def status(d, closed, position, history):
     return "Abwarten"
 
 
-def buy_levels(symbol, d, closed):
-    """Zwei mögliche Kaufpreise aus den letzten 20 fertigen Kerzen."""
-    window = d.iloc[closed - 20:closed]
-    rows = []
-    for kind, price in (("Ausbruch: kaufen über", window["High"].max()),
-                        ("Boden: kaufen nahe", window["Low"].min())):
-        t = targets(d, closed - 1, price)
-        rows.append({"Wert": symbol, "Art": kind, "Kaufpreis": round(price, 2),
-                     "Verkauf 1": round(t[0], 2), "Verkauf 2": round(t[1], 2),
-                     "Verkauf 3": round(t[2], 2)})
-    return rows
+def buy_levels(d, closed, strategy):
+    """Beobachtungsmarken für einen neuen Kauf, je nach Strategie."""
+    i = closed - 1
+    last, window = d.iloc[i], d.iloc[closed - 20:closed]
+    if strategy == "Fibonacci / Elliott":
+        size = last["W1"] - last["W0"]
+        if not (size > 0 and last["W2"] > last["W0"] and last["Close"] < last["Z1"]):
+            return "Gerade kein passendes Wellenmuster. Abwarten.", None
+        top, bottom = last["W1"] - 0.382 * size, last["W1"] - 0.618 * size
+        if last["W2"] < bottom:
+            return "Korrektur tiefer als 61,8 %. Abwarten.", None
+        text = (f"Kaufzone {bottom:.2f} bis {top:.2f} {unit()}, erst bei Erholung. "
+                f"Ungültig unter {last['W0']:.2f} {unit()}. Die Ziele sind vorläufig.")
+        return text, {"Verkauf 1": last["Z1"], "Verkauf 2": last["Z2"], "Verkauf 3": last["Z3"]}
+    if strategy == "Boden":
+        price = window["Low"].min()
+        text = (f"Kurs nahe {price:.2f} {unit()} beobachten und erst kaufen, wenn die "
+                "App \u201eKaufen\u201c meldet.")
+    else:
+        price = window["High"].max()
+        text = (f"Steigt der Kurs über {price:.2f} {unit()}, auf das Signal "
+                "\u201eKaufen\u201c achten.")
+    t = targets(d, i, price)
+    return text, {"Verkauf 1": t[0], "Verkauf 2": t[1], "Verkauf 3": t[2]}
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -196,7 +268,7 @@ NAMES = {"BTC-USD": "Bitcoin", "ETH-USD": "Ethereum", "LINK-USD": "Chainlink",
          "SPCX": "SpaceX"}
 
 
-def plan(symbol, d, closed, position, use_stop, factor):
+def plan(d, closed, position, use_stop, factor, strategy):
     """Wenn-dann-Plan nach den Regeln. Keine Vorhersage."""
     st.subheader("Was du laut Regeln tun kannst")
     if position:
@@ -205,17 +277,17 @@ def plan(symbol, d, closed, position, use_stop, factor):
                  f"{position['einstieg']:.2f} {unit()}.")
         for t in offen:
             st.write(f"- Steigt der Kurs auf **{t:.2f} {unit()}**: verkaufen (Kursziel).")
-        st.write("- Melden 3 von 4 Bausteinen fallende Kurse: verkaufen.")
+        if strategy == "Trend":
+            st.write("- Melden 3 von 4 Bausteinen fallende Kurse: verkaufen.")
+        else:
+            st.write(f"- Schließt der Kurs unter {position['aus']:.2f} {unit()}: verkaufen.")
         if use_stop:
             st.write(f"- Stop-Loss-Marke: {position['einstieg'] - factor * position['atr']:.2f} {unit()}")
     else:
-        high, low = buy_levels(symbol, d, closed)
-        st.write(f"- Steigt der Kurs über **{high['Kaufpreis']:.2f} {unit()}**: Ausbruch, "
-                 "Kauf prüfen und auf das Signal \u201eKaufen\u201c achten.")
-        st.write(f"- Fällt der Kurs nahe **{low['Kaufpreis']:.2f} {unit()}**: möglicher "
-                 "Boden, erst abwarten, ob er hält.")
-        st.write("- Dazwischen: abwarten.")
-        st.dataframe(pd.DataFrame([high, low]).drop(columns="Wert"), hide_index=True)
+        text, goals = buy_levels(d, closed, strategy)
+        st.write(text)
+        if goals:
+            st.dataframe(pd.DataFrame([goals]).round(2), hide_index=True)
 
 
 def analysts(symbol):
@@ -268,6 +340,7 @@ def main():
         return
     if rate != 1:
         st.caption(f"Alle Preise zum aktuellen Kurs umgerechnet: 1 € = {rate:.4f} US-Dollar.")
+    strategy = st.radio("Strategie", list(STRATEGIES), horizontal=True, key="strategie")
     with st.sidebar:
         text = st.text_area("Werte (mit Komma trennen)", ", ".join(NAMES))
         label = st.selectbox("Zeitrahmen", list(FRAMES), index=2)
@@ -289,7 +362,7 @@ def main():
             df = df.copy()
             df[["Open", "High", "Low", "Close"]] = df.reindex(
                 columns=["Open", "High", "Low", "Close"]) / rate
-            d = indicators(df, volume_filter)
+            d = apply_strategy(indicators(df, volume_filter), strategy)
             results[symbol] = (d, closed) + replay(d, closed)
         except Exception as error:
             st.warning(f"{symbol}: Kurse nicht abrufbar ({error}).")
@@ -297,6 +370,7 @@ def main():
         st.info("Trage links mindestens ein gültiges Kürzel ein.")
         return
 
+    st.caption(f"Strategie {strategy}: {STRATEGIES[strategy]}")
     single, heat = st.tabs(["Aktien und Krypto", "Krypto-Heatmap"])
     with heat:
         heatmap(symbols)
@@ -309,7 +383,7 @@ def main():
         box = (st.success if action == "Kaufen"
                else st.error if action.startswith("Verkaufen") else st.info)
         box(f"**{NAMES.get(chosen, chosen)}: {action}** (letzter Kurs {price:.2f} {unit()})")
-        plan(chosen, d, closed, position, use_stop, factor)
+        plan(d, closed, position, use_stop, factor, strategy)
         analysts(chosen)
         st.line_chart(d[["Close", "Schnitt 20", "Schnitt 50"]].tail(200))
         if history:
